@@ -1,0 +1,12 @@
+[project]
+name = "rag-application"
+version = "1.0.0"
+description = "Question answering over your own documents with retrieval-augmented generation on NVIDIA's hosted models."
+readme = "README.md"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
+addopts = "-q"
+filterwarnings = ["ignore:numpy.core._multiarray_umath:DeprecationWarning"]
