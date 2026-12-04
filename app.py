@@ -1,183 +1,164 @@
-import streamlit as st
-import requests
-import numpy as np
-import faiss
-from PyPDF2 import PdfReader
-from docx import Document
-from io import StringIO
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain.schema import Document as LCDocument
+"""Streamlit web app: upload a document and ask questions about it.
+
+    streamlit run app.py
+"""
+
+from __future__ import annotations
+
+import hashlib
 import os
-import re
+from pathlib import Path
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except Exception:
-    pass
+import numpy as np
+import streamlit as st
 
-EMBED_MODEL = os.getenv("EMBED_MODEL", "nvidia/llama-3.2-nv-embedqa-1b-v2")
-LLM_MODEL = os.getenv("LLM_MODEL", "meta/llama-3.3-70b-instruct")
+from rag.client import NvidiaAPIError, NvidiaClient
+from rag.config import ConfigError, Settings
+from rag.documents import SUPPORTED_EXTENSIONS, DocumentError, read_document, split_text
+from rag.index import VectorIndex
+from rag.pipeline import AnswerSource, RAGPipeline, RAGResult
 
+SAMPLE_DOCUMENT = Path(__file__).with_name("data.txt")
 
-def read_pdf(file):
-    reader = PdfReader(file)
-    return "\n".join([page.extract_text() or "" for page in reader.pages])
-
-def read_txt(file):
-    return StringIO(file.getvalue().decode("utf-8")).read()
-
-def read_docx(file):
-    doc = Document(file)
-    return "\n".join([p.text for p in doc.paragraphs])
-
-def read_data_txt():
-    return "RAG stands for Retrieval-Augmented Generation..."
+_SOURCE_LABELS = {
+    AnswerSource.DOCUMENT: ("Answered from the document", st.success),
+    AnswerSource.TASK: ("Done using the document", st.success),
+    AnswerSource.GENERAL: ("Not found in the document, so this answer comes from general knowledge", st.warning),
+    AnswerSource.NOT_FOUND: ("Not found in the document", st.info),
+}
 
 
-def is_task_question(question: str) -> bool:
-    q = question.lower().strip()
-    task_verbs = [
-        "summarize", "summary", "explain", "rewrite", "rephrase",
-        "extract", "list", "analyze", "analyse", "compare",
-        "format", "convert", "simplify", "improve",
-        "generate", "create", "outline", "describe"
-    ]
-    return any(v in q for v in task_verbs)
+def _use_streamlit_secret() -> None:
+    """On Streamlit Community Cloud the key is stored in st.secrets rather than the environment."""
+    if os.getenv("NVIDIA_API_KEY"):
+        return
+    try:
+        key = st.secrets.get("NVIDIA_API_KEY")
+    except Exception:  # no secrets file configured
+        return
+    if key:
+        os.environ["NVIDIA_API_KEY"] = str(key)
 
 
-def embed_chunks(chunks):
-    url = "https://integrate.api.nvidia.com/v1/embeddings"
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {os.getenv('NVIDIA_API_KEY')}"
-    }
-    payload = {"input": chunks, "model": EMBED_MODEL, "input_type": "passage"}
-    response = requests.post(url, json=payload, headers=headers, timeout=30)
-    response.raise_for_status()
-    return [item["embedding"] for item in response.json()["data"]]
-
-def get_query_embedding(question):
-    url = "https://integrate.api.nvidia.com/v1/embeddings"
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {os.getenv('NVIDIA_API_KEY')}"
-    }
-    payload = {"input": [question], "model": EMBED_MODEL, "input_type": "query"}
-    response = requests.post(url, json=payload, headers=headers, timeout=20)
-    response.raise_for_status()
-    return response.json()["data"][0]["embedding"]
+@st.cache_resource(show_spinner=False)
+def get_services() -> tuple[Settings, NvidiaClient, RAGPipeline]:
+    settings = Settings.from_env()
+    client = NvidiaClient(settings)
+    return settings, client, RAGPipeline(client, settings)
 
 
-def run_task_on_document(document_text, task):
-    url = "https://integrate.api.nvidia.com/v1/chat/completions"
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {os.getenv('NVIDIA_API_KEY')}"
-    }
+@st.cache_data(show_spinner=False, max_entries=32)
+def index_document(
+    file_hash: str, file_name: str, _data: bytes, embed_model: str, chunk_size: int, chunk_overlap: int
+) -> tuple[str, list[str], np.ndarray]:
+    """Read, chunk and embed a document.
 
-    prompt = f"""
-You are an AI assistant working ONLY with the given document.
-
-Perform the user's task using the document content.
-Do NOT say that information is missing.
-Do NOT refuse.
-Always attempt the task using what is available.
-
-Document:
-{document_text}
-
-Task:
-{task}
-"""
-
-    payload = {
-        "model": LLM_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.3,
-        "max_tokens": 2048
-    }
-
-    response = requests.post(url, headers=headers, json=payload, timeout=60)
-    response.raise_for_status()
-    return response.json()["choices"][0]["message"]["content"]
-
-def ask_llm_fact(context, question):
-    url = "https://integrate.api.nvidia.com/v1/chat/completions"
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {os.getenv('NVIDIA_API_KEY')}"
-    }
-
-    prompt = f"""
-Answer the question using ONLY the context below.
-If the answer truly does not exist, say "Not mentioned in the document".
-
-Context:
-{context}
-
-Question:
-{question}
-"""
-
-    payload = {
-        "model": LLM_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.3,
-        "max_tokens": 2048
-    }
-
-    response = requests.post(url, headers=headers, json=payload, timeout=60)
-    response.raise_for_status()
-    return response.json()["choices"][0]["message"]["content"]
+    Cached on the file's SHA-256 hash plus the model and chunk settings, so asking more questions
+    about the same file never re-embeds it. The raw bytes are excluded from the cache key.
+    """
+    text = read_document(file_name, _data)
+    chunks = split_text(text, chunk_size, chunk_overlap)
+    _, client, _ = get_services()
+    return text, chunks, client.embed(chunks, "passage")
 
 
-st.title("RAG")
+def main() -> None:
+    st.set_page_config(page_title="Document Q&A", page_icon="📄")
+    st.title("Document Q&A")
+    st.caption("Ask questions about a PDF, Word or text file. Answers come from the document, with sources.")
 
-uploaded_file = st.file_uploader(
-    "Upload PDF / TXT / DOCX (optional)",
-    type=["pdf", "txt", "docx"]
-)
-
-question = st.text_input("Ask a question or give a task:")
-use_doc_only = st.checkbox("Use only the uploaded document", value=bool(uploaded_file))
-
-if st.button("Generate Answer") and question.strip():
-
-    with st.spinner("Reading document..."):
-        if uploaded_file:
-            if uploaded_file.type == "application/pdf":
-                document_text = read_pdf(uploaded_file)
-            elif uploaded_file.type == "text/plain":
-                document_text = read_txt(uploaded_file)
-            else:
-                document_text = read_docx(uploaded_file)
-        else:
-            document_text = read_data_txt()
-
-    if is_task_question(question):
-        with st.spinner("Performing task on document..."):
-            result = run_task_on_document(document_text, question)
-            st.success("Result")
-            st.write(result)
+    _use_streamlit_secret()
+    try:
+        settings, _, pipeline = get_services()
+    except ConfigError as exc:
+        st.error(str(exc))
         st.stop()
 
+    with st.sidebar:
+        st.header("Document")
+        uploaded = st.file_uploader(
+            "Upload a file", type=[extension.lstrip(".") for extension in SUPPORTED_EXTENSIONS]
+        )
+        document_only = st.checkbox(
+            "Use only the uploaded document",
+            value=uploaded is not None,
+            help="When on, questions the document can't answer get 'Not mentioned in the document'. "
+            "When off, they're answered from the model's general knowledge, clearly labelled.",
+        )
+        expand = st.checkbox(
+            "Search with extra related queries",
+            value=True,
+            help="Asks the model for a few rephrasings of your question to find more relevant passages. "
+            "Skipped automatically for short documents.",
+        )
 
-    splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
-    docs = splitter.split_documents([LCDocument(page_content=document_text)])
-    texts = [d.page_content for d in docs]
+    if uploaded is not None:
+        file_name, data = uploaded.name, uploaded.getvalue()
+    else:
+        file_name, data = SAMPLE_DOCUMENT.name, SAMPLE_DOCUMENT.read_bytes()
+        st.info("No file uploaded, so questions are answered from the sample document (data.txt).")
 
-    with st.spinner("Embedding document..."):
-        embeddings = embed_chunks(texts)
-        index = faiss.IndexFlatL2(len(embeddings[0]))
-        index.add(np.array(embeddings).astype("float32"))
+    try:
+        with st.spinner("Reading and indexing the document..."):
+            text, chunks, embeddings = index_document(
+                hashlib.sha256(data).hexdigest(),
+                file_name,
+                data,
+                settings.embed_model,
+                settings.chunk_size,
+                settings.chunk_overlap,
+            )
+    except DocumentError as exc:
+        st.error(str(exc))
+        st.stop()
+    except NvidiaAPIError as exc:
+        st.error(f"Could not index the document. {exc}")
+        st.stop()
 
-    with st.spinner("Searching document..."):
-        q_emb = get_query_embedding(question)
-        D, I = index.search(np.array([q_emb]).astype("float32"), k=5)
-        context = "\n\n---\n\n".join(texts[i] for i in I[0])
+    index = VectorIndex.from_embeddings(chunks, embeddings, settings.embed_model)
+    st.sidebar.caption(f"{file_name}: {len(text):,} characters in {len(chunks)} chunks")
 
-    with st.spinner("Generating answer..."):
-        answer = ask_llm_fact(context, question)
-        st.success("Answer")
-        st.write(answer)
+    with st.form("question_form"):
+        question = st.text_input(
+            "Question or task", placeholder="e.g. Which vector databases are mentioned? or: Summarize this document"
+        )
+        submitted = st.form_submit_button("Get answer", type="primary")
+
+    if not submitted:
+        return
+    if not question.strip():
+        st.warning("Type a question first.")
+        return
+
+    try:
+        with st.spinner("Finding the answer..."):
+            result = pipeline.answer(
+                index, question, document_only=document_only, document_text=text, expand=expand
+            )
+    except NvidiaAPIError as exc:
+        st.error(str(exc))
+        return
+    _show_result(result)
+
+
+def _show_result(result: RAGResult) -> None:
+    label, show = _SOURCE_LABELS[result.source]
+    show(label)
+    st.markdown(result.answer)
+    if result.note:
+        st.caption(result.note)
+
+    if result.hits:
+        with st.expander(f"Sources ({len(result.hits)})"):
+            for number, hit in enumerate(result.hits, start=1):
+                st.markdown(f"**[{number}]** similarity {hit.score:.2f}")
+                st.text(hit.text)
+    if len(result.queries) > 1:
+        with st.expander("Search queries used"):
+            for query in result.queries:
+                st.markdown(f"- {query}")
+    steps = " · ".join(f"{name.replace('_', ' ')} {seconds:.1f}s" for name, seconds in result.timings.items())
+    st.caption(f"Time: {steps}")
+
+
+main()

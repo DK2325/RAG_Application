@@ -1,49 +1,57 @@
-import requests
-import faiss
-import numpy as np
-import pickle
-from load_chunk import load_chunk
-import os 
+"""Build the search index for the command-line tool from a PDF, Word or text file.
 
-print("Loading and splitting chunks from data.txt...")
-chunks = load_chunk("data.txt")
-texts = [chunk.page_content for chunk in chunks]
+    python embed_chunks.py                  # indexes data.txt
+    python embed_chunks.py report.pdf       # indexes another file
+"""
 
-def get_embedding(texts):
-    """Gets embeddings for a list of text passages."""
-    url = "https://integrate.api.nvidia.com/v1/embeddings"
-    
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {os.getenv('NVIDIA_API_KEY')}"
-    }
-    
-    payload = {
-        "input": texts,
-        "model": "nvidia/llama-3.2-nv-embedqa-1b-v2",
-        "input_type": "passage"
-    }
-    
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from time import perf_counter
+
+from rag.client import NvidiaAPIError, NvidiaClient
+from rag.config import ConfigError, Settings
+from rag.documents import DocumentError, read_path, split_text
+from rag.index import CHUNKS_FILE, INDEX_FILE, VectorIndex
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Chunk and embed a document into a FAISS index.")
+    parser.add_argument("document", nargs="?", default="data.txt", help="file to index (default: data.txt)")
+    parser.add_argument("--output-dir", default=".", help="where to write the index (default: current folder)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="show detailed logs")
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO if args.verbose else logging.WARNING, format="%(levelname)s %(name)s: %(message)s"
+    )
+
     try:
-        response = requests.post(url, json=payload, headers=headers)
-        response.raise_for_status()
-        return [item["embedding"] for item in response.json()["data"]]
-    except requests.exceptions.RequestException as e:
-        print(f"API ERROR: {e}")
-        return []
+        settings = Settings.from_env()
+        text = read_path(args.document)
+    except (ConfigError, DocumentError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"Error: could not open '{args.document}': {exc.strerror or exc}", file=sys.stderr)
+        return 2
 
-print(f"Generating embeddings for {len(texts)} chunks...")
-embeddings = get_embedding(texts)
+    chunks = split_text(text, settings.chunk_size, settings.chunk_overlap)
+    print(f"Embedding {len(chunks)} chunks from '{args.document}' with {settings.embed_model}...")
+    started = perf_counter()
+    try:
+        index = VectorIndex.build(chunks, NvidiaClient(settings), settings.embed_model)
+    except NvidiaAPIError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    index.save(args.output_dir)
+    print(
+        f"Saved {index.size} vectors ({index.dim} dimensions) to {INDEX_FILE} and {CHUNKS_FILE} "
+        f"in {perf_counter() - started:.1f}s."
+    )
+    return 0
 
-if embeddings:
-    dim = len(embeddings[0])
-    index = faiss.IndexFlatL2(dim)
-    index.add(np.array(embeddings).astype("float32"))
-    faiss.write_index(index, "faiss_index.bin")
 
-    with open("text_chunks.pkl", "wb") as f:
-        pickle.dump(chunks, f)
-
-    print(f"Successfully saved {len(embeddings)} embeddings to faiss_index.bin and chunks to text_chunks.pkl")
-else:
-    print("No embeddings were generated. Exiting.")
+if __name__ == "__main__":
+    sys.exit(main())

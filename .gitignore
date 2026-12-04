@@ -1,10 +1,18 @@
-# Compiled files
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+.pytest_cache/
 
-# RAG Index Files (Large/Intermediate)
+# Virtual environments
+.venv/
+venv/
+
+# Generated search index
 faiss_index.bin
+text_chunks.json
 text_chunks.pkl
 
-# Environment variable file (Always ignore this for security)
+# Secrets: never commit these
 .env
+.streamlit/secrets.toml
