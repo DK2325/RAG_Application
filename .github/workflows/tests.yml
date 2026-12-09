@@ -19,3 +19,14 @@ jobs:
       - run: pip install -r requirements-dev.txt
       # The tests run offline with a fake API client, so no API key is needed.
       - run: pytest
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t rag-application .
+      - name: Check the Nginx config
+        run: docker run --rm -v "$PWD/deploy/nginx/rag-application.conf:/etc/nginx/conf.d/default.conf:ro" nginx:1.27-alpine nginx -t
+      - name: Lint the EC2 setup script
+        run: shellcheck deploy/setup-ec2.sh

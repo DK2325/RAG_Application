@@ -80,13 +80,35 @@ python rag_ans.py                      # prompts for the question
 
 `rag_ans.py` options: `--doc-only` (never use general knowledge), `--no-expand` (search with the question only), `--index-dir DIR`, `-v` (detailed logs). The index records which embedding model built it, and `rag_ans.py` refuses to use an index built with a different model.
 
+### Docker
+
+```bash
+docker compose up --build        # with NVIDIA_API_KEY set in your shell
+```
+
+The app is then on http://127.0.0.1:8501. The container runs as a non-root user, has a health check, and listens on localhost only.
+
+## Deployment on AWS
+
+The production setup runs the container on **AWS EC2** behind **Nginx** as a reverse proxy, with **HTTPS from Let's Encrypt** and an automatic HTTP-to-HTTPS redirect. The NVIDIA API key is stored in **AWS Secrets Manager** and read at startup through an **IAM role** attached to the instance, so no secret is hardcoded in the code, the image or the server. The role's policy allows reading that one secret and nothing else.
+
+```
+Browser ──HTTPS──► Nginx (Let's Encrypt) ──► Docker: Streamlit app ──► NVIDIA API
+                                                   │
+                                        IAM role ──► Secrets Manager
+```
+
+See [deploy/README.md](deploy/README.md) for the step-by-step guide. `deploy/setup-ec2.sh` sets up a fresh Ubuntu instance with one command.
+
 ## Configuration
 
 All settings are environment variables (or `.env` entries). Only the API key is required.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `NVIDIA_API_KEY` | (required) | Your NVIDIA API key |
+| `NVIDIA_API_KEY` | (required, unless `AWS_SECRET_ID` is set) | Your NVIDIA API key |
+| `AWS_SECRET_ID` | (empty) | Name or ARN of an AWS Secrets Manager secret holding the key, either as plain text or as `{"NVIDIA_API_KEY": "..."}`. Used only when `NVIDIA_API_KEY` isn't set. |
+| `AWS_REGION` | (empty) | Region of that secret, e.g. `ap-south-1` |
 | `EMBED_MODEL` | `nvidia/nemotron-3.5-embed-1b` | Embedding model. Rebuild the index after changing it. |
 | `LLM_MODEL` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | Chat model |
 | `RAG_CHUNK_SIZE` | `1000` | Characters per chunk |
@@ -113,6 +135,9 @@ If you switch to a chat model that doesn't accept the `reasoning_effort` field, 
 │   ├── documents.py     PDF, DOCX and text extraction, and chunking
 │   ├── index.py         FAISS index: search, save and load
 │   └── pipeline.py      Query expansion, retrieval, answering and fallbacks
+├── deploy/              AWS EC2 guide, Nginx config, IAM policy, setup script
+├── Dockerfile           Container image
+├── docker-compose.yml   Runs the container (localhost only, behind Nginx)
 ├── tests/               Offline tests (no API key needed)
 ├── data.txt             Sample document
 ├── .env.example         Template for your settings
