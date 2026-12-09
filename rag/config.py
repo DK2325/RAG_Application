@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 
@@ -34,8 +35,9 @@ class Settings:
     def __post_init__(self) -> None:
         if not self.api_key:
             raise ConfigError(
-                "NVIDIA_API_KEY is not set. Set it as an environment variable or put it in a "
-                ".env file (see .env.example). Keys are available at https://build.nvidia.com."
+                "NVIDIA_API_KEY is not set. Set it as an environment variable, put it in a .env file "
+                "(see .env.example), or set AWS_SECRET_ID to read it from AWS Secrets Manager. "
+                "Keys are available at https://build.nvidia.com."
             )
         if self.chunk_size <= 0:
             raise ConfigError("RAG_CHUNK_SIZE must be greater than 0.")
@@ -66,7 +68,7 @@ class Settings:
                 load_dotenv(override=False)
 
         return cls(
-            api_key=os.getenv("NVIDIA_API_KEY", "").strip(),
+            api_key=os.getenv("NVIDIA_API_KEY", "").strip() or _api_key_from_aws(),
             base_url=os.getenv("NVIDIA_BASE_URL", DEFAULT_BASE_URL).strip().rstrip("/"),
             embed_model=os.getenv("EMBED_MODEL", DEFAULT_EMBED_MODEL).strip(),
             llm_model=os.getenv("LLM_MODEL", DEFAULT_LLM_MODEL).strip(),
@@ -78,6 +80,57 @@ class Settings:
             request_timeout=_float_env("NVIDIA_TIMEOUT", 60.0),
             max_retries=_int_env("NVIDIA_MAX_RETRIES", 3),
         )
+
+
+def _api_key_from_aws() -> str:
+    """Read the API key from AWS Secrets Manager when AWS_SECRET_ID is set, otherwise return "".
+
+    Credentials come from boto3's normal chain. On EC2 that is the instance's IAM role, so no
+    AWS keys or API keys are stored on the server or in the code.
+    """
+    secret_id = os.getenv("AWS_SECRET_ID", "").strip()
+    if not secret_id:
+        return ""
+    try:
+        import boto3
+        from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError, NoRegionError
+    except ImportError:
+        raise ConfigError("AWS_SECRET_ID is set but boto3 is not installed. Run: pip install boto3") from None
+
+    region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or None
+    try:
+        response = boto3.client("secretsmanager", region_name=region).get_secret_value(SecretId=secret_id)
+    except NoRegionError:
+        raise ConfigError("AWS_SECRET_ID is set but no region is. Set AWS_REGION, e.g. ap-south-1.") from None
+    except NoCredentialsError:
+        raise ConfigError(
+            "No AWS credentials were found to read the secret. On EC2, attach an IAM role to the instance; "
+            "inside Docker, also set the instance's metadata hop limit to 2."
+        ) from None
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "unknown error")
+        raise ConfigError(
+            f"Could not read secret '{secret_id}' from AWS Secrets Manager ({code}). Check the secret name and "
+            "region, and that the IAM role allows secretsmanager:GetSecretValue on it."
+        ) from None
+    except BotoCoreError as exc:
+        raise ConfigError(f"Could not reach AWS Secrets Manager: {exc}") from None
+    return _parse_secret(response.get("SecretString") or "")
+
+
+def _parse_secret(secret: str) -> str:
+    """Accept either the bare key or a JSON object with an NVIDIA_API_KEY field (the console's key/value form)."""
+    secret = secret.strip()
+    if not secret.startswith("{"):
+        return secret
+    try:
+        data = json.loads(secret)
+    except ValueError:
+        raise ConfigError("The AWS secret looks like JSON but could not be parsed.") from None
+    value = data.get("NVIDIA_API_KEY") if isinstance(data, dict) else None
+    if not value:
+        raise ConfigError("The AWS secret is JSON but has no NVIDIA_API_KEY field.")
+    return str(value).strip()
 
 
 def _int_env(name: str, default: int) -> int:

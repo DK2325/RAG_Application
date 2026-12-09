@@ -5,6 +5,7 @@ from rag.config import DEFAULT_EMBED_MODEL, DEFAULT_LLM_MODEL, ConfigError, Sett
 ENV_VARS = (
     "NVIDIA_API_KEY", "NVIDIA_BASE_URL", "EMBED_MODEL", "LLM_MODEL", "RAG_CHUNK_SIZE", "RAG_CHUNK_OVERLAP",
     "RAG_TOP_K", "LLM_EXPANSION_REASONING", "LLM_ANSWER_REASONING", "NVIDIA_TIMEOUT", "NVIDIA_MAX_RETRIES",
+    "AWS_SECRET_ID", "AWS_REGION", "AWS_DEFAULT_REGION",
 )
 
 
@@ -56,4 +57,91 @@ def test_invalid_values(monkeypatch, name, value, message):
     monkeypatch.setenv("NVIDIA_API_KEY", "abc")
     monkeypatch.setenv(name, value)
     with pytest.raises(ConfigError, match=message):
+        Settings.from_env(load_env_file=False)
+
+
+# --- AWS Secrets Manager ------------------------------------------------------------------
+
+
+class FakeSecretsManager:
+    def __init__(self, secret_string=None, error=None):
+        self.secret_string = secret_string
+        self.error = error
+        self.requested = []
+
+    def get_secret_value(self, SecretId):
+        self.requested.append(SecretId)
+        if self.error:
+            raise self.error
+        return {"SecretString": self.secret_string}
+
+
+@pytest.fixture
+def fake_aws(monkeypatch):
+    boto3 = pytest.importorskip("boto3")
+    calls = {}
+
+    def install(**kwargs):
+        client = FakeSecretsManager(**kwargs)
+
+        def fake_client(service, region_name=None):
+            calls.update(service=service, region=region_name)
+            return client
+
+        monkeypatch.setattr(boto3, "client", fake_client)
+        return client, calls
+
+    return install
+
+
+def test_reads_plain_key_from_secrets_manager(monkeypatch, fake_aws):
+    client, calls = fake_aws(secret_string="nvapi-from-aws\n")
+    monkeypatch.setenv("AWS_SECRET_ID", "rag/nvidia")
+    monkeypatch.setenv("AWS_REGION", "ap-south-1")
+    assert Settings.from_env(load_env_file=False).api_key == "nvapi-from-aws"
+    assert client.requested == ["rag/nvidia"]
+    assert calls == {"service": "secretsmanager", "region": "ap-south-1"}
+
+
+def test_reads_key_value_secret_from_secrets_manager(monkeypatch, fake_aws):
+    fake_aws(secret_string='{"NVIDIA_API_KEY": "nvapi-json"}')
+    monkeypatch.setenv("AWS_SECRET_ID", "rag/nvidia")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    assert Settings.from_env(load_env_file=False).api_key == "nvapi-json"
+
+
+def test_environment_key_wins_over_secrets_manager(monkeypatch, fake_aws):
+    client, _ = fake_aws(secret_string="nvapi-from-aws")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-env")
+    monkeypatch.setenv("AWS_SECRET_ID", "rag/nvidia")
+    assert Settings.from_env(load_env_file=False).api_key == "nvapi-env"
+    assert client.requested == []
+
+
+def test_json_secret_without_the_field_is_an_error(monkeypatch, fake_aws):
+    fake_aws(secret_string='{"OTHER": "x"}')
+    monkeypatch.setenv("AWS_SECRET_ID", "rag/nvidia")
+    monkeypatch.setenv("AWS_REGION", "ap-south-1")
+    with pytest.raises(ConfigError, match="no NVIDIA_API_KEY field"):
+        Settings.from_env(load_env_file=False)
+
+
+def test_access_denied_explains_the_iam_role(monkeypatch, fake_aws):
+    from botocore.exceptions import ClientError
+
+    denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "nope"}}, "GetSecretValue")
+    fake_aws(error=denied)
+    monkeypatch.setenv("AWS_SECRET_ID", "rag/nvidia")
+    monkeypatch.setenv("AWS_REGION", "ap-south-1")
+    with pytest.raises(ConfigError, match="AccessDeniedException.*secretsmanager:GetSecretValue"):
+        Settings.from_env(load_env_file=False)
+
+
+def test_missing_credentials_mentions_the_instance_role(monkeypatch, fake_aws):
+    from botocore.exceptions import NoCredentialsError
+
+    fake_aws(error=NoCredentialsError())
+    monkeypatch.setenv("AWS_SECRET_ID", "rag/nvidia")
+    monkeypatch.setenv("AWS_REGION", "ap-south-1")
+    with pytest.raises(ConfigError, match="IAM role"):
         Settings.from_env(load_env_file=False)
