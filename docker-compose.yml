@@ -1,0 +1,14 @@
+services:
+  app:
+    build: .
+    image: rag-application
+    restart: unless-stopped
+    # Bound to localhost only: the public reaches the app through Nginx on ports 80/443.
+    ports:
+      - "127.0.0.1:8501:8501"
+    environment:
+      # On EC2, set AWS_SECRET_ID and AWS_REGION and the key is read from AWS Secrets Manager
+      # using the instance's IAM role. For local runs, set NVIDIA_API_KEY in your shell instead.
+      AWS_SECRET_ID: ${AWS_SECRET_ID:-}
+      AWS_REGION: ${AWS_REGION:-}
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
